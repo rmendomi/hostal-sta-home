@@ -684,3 +684,10 @@ input:hover, select:hover, textarea:hover { border-color: var(--ink-3); }
 body:not([data-view="inicio"]):not([data-view="mi-reserva"]) .wa-float { display: none; }
 @media print { .wa-float { display: none; } }
 @media (max-width: 760px) { body[data-view="inicio"] .site-foot, body[data-view="mi-reserva"] .site-foot { padding-bottom: calc(84px + env(safe-area-inset-bottom)); } }
+
+/* Aviso de cookies de Google Analytics (web/analytics.js) */
+.consent { position: fixed; left: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 50; max-width: 420px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 14px 16px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r, 12px); box-shadow: var(--shadow-lg); font-size: 14px; line-height: 1.45; }
+.consent p { margin: 0; flex: 1 1 240px; }
+.consent-btns { display: flex; gap: 8px; margin-left: auto; }
+@media (max-width: 760px) { .consent { right: 16px; max-width: none; } }
+@media print { .consent { display: none; } }

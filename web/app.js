@@ -4,6 +4,7 @@ import { createApi } from './api.js';
 import { html, raw, esc, $, $$, icon, clp, human, plural, addDays, diffDays, toast, openSheet, closeSheet, confirmSheet, rangePicker, guestStepper, bindSteppers, closePops, countdown, copyText, revealOnScroll, AMENITY_ICON, PAY_STATUS } from './ui.js';
 import { floorPlan, logoMark } from './art.js';
 import { ledger } from './ledger.js';
+import { initAnalytics, track, pageview, roomItem, markStaff } from './analytics.js';
 import { UNIT_LABEL, stayDays } from '../core/pricing.js';
 import { humanLong } from '../core/dates.js';
 
@@ -56,9 +57,11 @@ function cleanup() { S.cleanup.forEach((f) => f()); S.cleanup = []; closeSheet()
 async function render() {
   if (!S.info) return; // aún cargando: boot() llama a render() cuando llegan los datos
   cleanup();
+  const shown = route;
   const [head, ...rest] = route.split('/');
   document.body.dataset.view = head || 'inicio';
   if (head === 'panel') {
+    markStaff();
     const { renderAdmin } = await import('./admin.js');
     return renderAdmin({ api: S.api, info: S.info, root: app, go, rest });
   }
@@ -71,12 +74,14 @@ async function render() {
     else if (head === 'reserva') await viewBooking(main, rest);
     else if (head === 'mi-reserva') viewLookup(main);
     else if (head === 'pago-simulado') viewGateway(main, rest[0]);
-    else if (head === 'error-pago') viewMessage(main, 'No pudimos confirmar el pago', 'Si se hizo un cargo en tu tarjeta, escríbenos con tu código de reserva y lo revisamos de inmediato.');
+    else if (head === 'error-pago') { track('payment_failed', { result: 'error_retorno' }); viewMessage(main, 'No pudimos confirmar el pago', 'Si se hizo un cargo en tu tarjeta, escríbenos con tu código de reserva y lo revisamos de inmediato.'); }
     else viewMessage(main, 'Página no encontrada', 'Vuelve a la portada para buscar disponibilidad.');
   } catch (e) {
     console.error(e);
     viewMessage(main, 'Algo no funcionó', e.message || 'Intenta de nuevo en un momento.');
   }
+  // Si la vista redirigió a otra ruta, esa otra ya contó su propia visita.
+  if (route === shown) pageview(route);
   if (head && head !== 'inicio') window.scrollTo(0, 0);
   revealOnScroll(main, '.section-head, .room, .services, .loc > *, .policies > div, .rcard, .co-step, .bk-grid > *');
   onScroll();
@@ -239,6 +244,8 @@ function openDates(state, after, onDone = null) {
 }
 
 function startSearch(s) {
+  const nights = diffDays(s.checkin, s.checkout);
+  track('search', { search_term: `${s.checkin} a ${s.checkout}`, checkin: s.checkin, checkout: s.checkout, nights, adults: s.adults, children: s.children, guests: s.adults + s.children, lead_time_days: diffDays(S.info.today, s.checkin), checkin_month: s.checkin.slice(0, 7), checkin_weekday: new Date(`${s.checkin}T12:00:00`).toLocaleDateString('es-CL', { weekday: 'long' }) });
   S.search = s;
   ss.set('se-search', s);
   S.selection = [];
@@ -379,8 +386,11 @@ function viewHome(main) {
     const r = e.target.closest('[data-room]');
     if (r) return openRoom(r.dataset.room);
     const h = e.target.closest('[data-house]');
-    if (h) lightbox(house, +h.dataset.house, 'La casa');
+    if (h) { track('view_gallery', { gallery: 'casa', photo_index: +h.dataset.house }); lightbox(house, +h.dataset.house, 'La casa'); }
   });
+  main.addEventListener('toggle', (e) => {
+    if (e.target.matches?.('.faq details') && e.target.open) track('faq_open', { question: $('summary', e.target).textContent.trim().slice(0, 100) });
+  }, true);
 
 }
 
@@ -431,6 +441,7 @@ function openRoom(id, { fromResults = null } = {}) {
   const r = S.info.rooms.find((x) => x.id === id);
   if (!r) return;
   const photos = r.photos || [];
+  track('view_item', { currency: 'CLP', value: r.baseRate, items: [roomItem(r)], from: fromResults ? 'resultados' : 'portada' });
   // Fotos de la casa descritas como baño: se muestran en las habitaciones que lo comparten.
   const bath = r.bathroom === 'compartido' ? (S.info.housePhotos || []).filter((p) => /ba[ñn]o/i.test(p.alt || '')) : [];
   const sheet = openSheet(html`<article class="room-detail">
@@ -482,6 +493,11 @@ async function viewResults(main) {
     return;
   }
   S.results = res;
+  {
+    const avail = res.results.filter((r) => r.available);
+    track('view_item_list', { item_list_name: 'Habitaciones disponibles', items: avail.map((r, i) => roomItem(r.room, { price: r.price?.total, index: i })), available_rooms: avail.length, nights: res.nights });
+    if (!avail.length) track('no_availability', { checkin: s.checkin, checkout: s.checkout, nights: res.nights, guests: s.adults + s.children });
+  }
   const sel = S.selection;
   // Una habitación elegida antes puede haberse ocupado: se quita de la selección.
   for (let i = sel.length - 1; i >= 0; i--) if (!res.results.find((r) => r.room.id === sel[i].roomId)?.available) sel.splice(i, 1);
@@ -550,6 +566,8 @@ async function viewResults(main) {
 
   const toggle = (id) => {
     const i = sel.findIndex((x) => x.roomId === id);
+    const hit = res.results.find((x) => x.room.id === id);
+    track(i >= 0 ? 'remove_from_cart' : 'add_to_cart', { currency: 'CLP', value: hit.price?.total || 0, items: [roomItem(hit.room, { price: hit.price?.total })] });
     if (i >= 0) sel.splice(i, 1);
     else {
       const r = res.results.find((x) => x.room.id === id).room;
@@ -564,7 +582,7 @@ async function viewResults(main) {
     const t = e.target.closest('[data-toggle]');
     if (t) return toggle(t.dataset.toggle);
     const x = e.target.closest('[data-extend]');
-    if (x) return startSearch({ ...s, checkout: x.dataset.extend });
+    if (x) { track('extend_stay_click', { new_checkout: x.dataset.extend }); return startSearch({ ...s, checkout: x.dataset.extend }); }
     const v = e.target.closest('[data-room]');
     if (v) {
       const r = res.results.find((x) => x.room.id === v.dataset.room);
@@ -677,8 +695,11 @@ async function viewCheckout(main) {
     }
   };
   await redraw();
+  const cartItems = () => (S.quote?.items || []).map((i) => ({ item_id: i.roomId, item_name: i.roomName, price: i.subtotal, quantity: 1 }));
+  if (S.quote) track('begin_checkout', { currency: 'CLP', value: S.quote.total, items: cartItems(), nights: S.quote.nights, rooms: sel.length });
+  const extraName = (id) => extras.find((x) => x.id === id)?.name || id;
 
-  $$('.extra input', main).forEach((c) => c.addEventListener('change', () => { if (c.checked) S.extras.add(c.value); else S.extras.delete(c.value); redraw(); }));
+  $$('.extra input', main).forEach((c) => c.addEventListener('change', () => { track(c.checked ? 'add_extra' : 'remove_extra', { extra_name: extraName(c.value) }); if (c.checked) S.extras.add(c.value); else S.extras.delete(c.value); redraw(); }));
   $$('[data-xdays]', main).forEach((box) => {
     const st = S.extraDays[box.dataset.xdays];
     const sync = () => {
@@ -691,6 +712,7 @@ async function viewCheckout(main) {
     box.addEventListener('click', (e) => {
       // Marcar la tarjeta elige todos los días; desmarcarla los quita todos.
       if (e.target.closest('.xd-all')) {
+        track(st.days.size ? 'remove_extra' : 'add_extra', { extra_name: extraName(box.dataset.xdays) });
         if (st.days.size) st.days.clear(); else days.forEach((d) => st.days.add(d));
         return sync();
       }
@@ -712,11 +734,13 @@ async function viewCheckout(main) {
     const accept = $('#accept', main).checked;
     $('#accept-err', main).hidden = accept;
     if (!form.checkValidity() || !accept) {
+      track('checkout_form_error', { fields: [...Object.keys(clientErrors(guest)), ...(accept ? [] : ['condiciones'])].join(',') });
       markInvalid(form, clientErrors(guest));
       (form.querySelector('[aria-invalid]') || $('#accept', main)).focus();
       return;
     }
     btn.disabled = true; btn.classList.add('busy');
+    track('add_payment_info', { currency: 'CLP', value: S.quote?.total, payment_type: S.info.payment?.providerName || 'Flow', due_now: S.quote?.payment?.dueNow, items: cartItems(), country: guest.country || '', arrival_time: guest.arrivalTime || 'sin_dato', has_notes: !!guest.notes });
     try {
       // Un intento anterior que no llegó a pagar no debe bloquear este.
       const prev = ss.get('se-pending');
@@ -736,6 +760,7 @@ async function viewCheckout(main) {
       } else go(`reserva/${booking.code}/${token}/confirmada`);
     } catch (err) {
       btn.disabled = false; btn.classList.remove('busy');
+      track('checkout_error', { error_message: String(err.message || '').slice(0, 100), status: err.status || 0 });
       if (err.fields) { markInvalid(form, err.fields); form.querySelector('[aria-invalid]')?.focus(); }
       toast(err.message, 'bad');
       if (err.status === 409) setTimeout(() => go('buscar'), 1800);
@@ -805,6 +830,7 @@ async function viewBooking(main, [code, token, result]) {
     return viewMessage(main, 'No encontramos la reserva', e.message);
   }
   const biz = S.info.business;
+  bookingEvents(b, result);
   const banner = {
     confirmada: ['ok', 'check', result === 'autorizado' || result === 'confirmada' ? '¡Listo! Tu reserva está confirmada.' : 'Reserva confirmada', `Te enviamos el detalle a ${b.guest.email}. Guarda tu código: lo necesitas para cambiar o cancelar.`],
     pendiente_pago: ['warn', 'clock', result === 'rechazado' ? 'El pago no se aprobó' : result === 'anulado' ? 'El pago no se completó' : result === 'pendiente' ? 'Tu pago se está procesando' : 'Falta pagar el anticipo', result === 'rechazado' ? 'Tu banco rechazó el pago. Puedes intentar con otra tarjeta: tus noches siguen apartadas un momento más.' : result === 'pendiente' ? 'Apenas el medio de pago lo confirme, tu reserva queda confirmada y te avisamos por correo. No vuelvas a pagar.' : 'Tus noches siguen apartadas mientras corre el tiempo. Completa el pago para confirmar.'],
@@ -844,6 +870,7 @@ async function viewBooking(main, [code, token, result]) {
     S.cleanup.push(countdown($('#left', main), b.expiresAt, () => render()));
     $('#retry', main).addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
+      track('payment_retry', { value: b.depositAmount, previous_result: result || 'sin_dato' });
       try { S.api.goToPayment(await S.api.pub('startPayment', { code: b.code, token })); } catch (err) { toast(err.message, 'bad'); e.currentTarget.disabled = false; }
     });
   }
@@ -857,9 +884,24 @@ async function viewBooking(main, [code, token, result]) {
       danger: true,
     });
     if (!ok) return;
-    try { await S.api.pub('cancelBooking', { code: b.code, token }); toast('Reserva cancelada'); render(); } catch (err) { toast(err.message, 'bad'); }
+    try { await S.api.pub('cancelBooking', { code: b.code, token }); track('refund', { currency: 'CLP', transaction_id: b.code, value: c.refund || 0, free_cancel: !!c.free }); toast('Reserva cancelada'); render(); } catch (err) { toast(err.message, 'bad'); }
   });
   $('#change', main)?.addEventListener('click', () => changeDatesSheet(b, token));
+}
+
+// Compra (una vez por reserva y navegador) o pago fallido, según cómo volvió de la pasarela.
+function bookingEvents(b, result) {
+  if (b.status === 'confirmada' && (result === 'autorizado' || result === 'confirmada')) {
+    const key = `se-ga-p-${b.code}`;
+    try { if (localStorage.getItem(key)) return; localStorage.setItem(key, '1'); } catch { /* sin almacenamiento */ }
+    const q = b.quote || {};
+    track('purchase', {
+      currency: 'CLP', transaction_id: b.code, value: q.total || 0, deposit_paid: b.depositAmount || 0,
+      nights: diffDays(b.checkin, b.checkout), lead_time_days: diffDays(S.info.today, b.checkin),
+      guests: b.items.reduce((a, i) => a + i.adults + i.children, 0), rooms: b.items.length,
+      items: (q.items || b.items).map((i) => ({ item_id: i.roomId, item_name: i.roomName, price: i.subtotal ?? 0, quantity: 1 })),
+    });
+  } else if (b.status === 'pendiente_pago' && result) track('payment_failed', { result });
 }
 
 function changeDatesSheet(b, token) {
@@ -876,7 +918,7 @@ function changeDatesSheet(b, token) {
         <button class="btn btn-primary" data-apply>Confirmar nuevas fechas</button>` : html`<p>${icon('alert')} Tu habitación no está libre en esas fechas.</p>`}
       </div>`;
       $('[data-apply]', out)?.addEventListener('click', async () => {
-        try { await S.api.pub('changeBooking', { code: b.code, token, ...state }); closeSheet(); toast('Fechas cambiadas'); render(); } catch (err) { toast(err.message, 'bad'); }
+        try { await S.api.pub('changeBooking', { code: b.code, token, ...state }); track('change_dates', { difference: r.difference, nights: diffDays(state.checkin, state.checkout) }); closeSheet(); toast('Fechas cambiadas'); render(); } catch (err) { toast(err.message, 'bad'); }
       });
     } catch (e) { out.innerHTML = html`<p class="warn-text">${e.message}</p>`; }
   };
@@ -900,6 +942,7 @@ function viewLookup(main) {
     const err = $('#lk-err', main);
     try {
       const { booking, token } = await S.api.pub('getBooking', f);
+      track('booking_lookup', { status: booking.status });
       go(`reserva/${booking.code}/${token}`);
     } catch (x) { err.hidden = false; err.textContent = x.message; }
   });
@@ -907,6 +950,7 @@ function viewLookup(main) {
 
 // ---------- Arranque ----------
 (async function boot() {
+  initAnalytics();
   try {
     S.api = await createApi();
     S.info = await S.api.pub('info');
